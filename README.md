@@ -67,5 +67,14 @@ overhead  = T(m) / (m*R)         (cenário 3)
 ## Relatório
 
 `relatorio.tex` é o arquivo para importar no Overleaf. Os pontos marcados em
-vermelho/`PREENCHER` devem ser substituídos pelos dados medidos, pelo nome dos
-integrantes e pela URL pública do repositório.
+vermelho/`PREENCHER` devem ser substituídos pelo nome dos integrantes, pela URL
+pública do repositório e pelas contribuições individuais.
+
+Para regenerar as figuras incluídas no relatório a partir dos CSVs:
+
+```bash
+python3 gerar_graficos.py
+```
+
+O script grava PDFs (para o Overleaf) e PNGs (para conferência) em
+`resultados/graficos/`.

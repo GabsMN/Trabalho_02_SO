@@ -1,0 +1,802 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazilian]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{hyperref}
+
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,citecolor=blue!70!black,
+            urlcolor=blue!70!black,pdftitle={TP2 - Sistemas Operacionais}}
+
+\linespread{1.0}
+\setlength{\parindent}{1.2cm}
+\setlength{\parskip}{2pt}
+\setlength{\emergencystretch}{2em}
+
+% ------------------------------------------------------------------ %
+% Comandos auxiliares para os pontos que devem ser preenchidos        %
+% ------------------------------------------------------------------ %
+\newenvironment{pend}{%
+  \begin{tcolorbox}[colback=red!5,colframe=red!60!black,boxrule=0.4pt,
+    arc=1pt,left=2mm,right=2mm,top=0.8mm,bottom=0.8mm]
+  \footnotesize\textbf{PREENCHER: }\ignorespaces
+}{%
+  \end{tcolorbox}}
+
+\makeatletter
+\newcommand{\ph}[1][]{\textcolor{red!75!black}{%
+  \textbf{[\if\relax\detokenize{#1}\relax ---\else #1\fi]}}}
+\makeatother
+
+\lstdefinestyle{pseudo}{
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{gray!80},
+  frame=single, framerule=0.4pt, rulecolor=\color{gray!60},
+  numbers=left, numberstyle=\tiny\color{gray},
+  tabsize=2, breaklines=true, columns=fullflexible,
+  xleftmargin=1.0em, morekeywords={loop,endloop,thread,wait,signal,if,else,
+    for,while,return,par,atomic}
+}
+\lstset{style=pseudo}
+
+\title{\textbf{Trabalho Prático 2 --- Sistemas Operacionais}\\
+       \large Sincronização de threads: montanha-russa, babuínos e H2O}
+\author{\ph[nomes dos integrantes, matrículas]\\
+        \small CEFET-MG --- \ph[curso] --- Professora Michelle Hanne}
+\date{\ph[data de entrega]}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Este trabalho apresenta a implementação, a verificação e a avaliação de
+soluções de sincronização para três problemas clássicos de programação
+concorrente: a montanha-russa (com um e com múltiplos carros), a travessia dos
+babuínos e a formação de moléculas de H2O. Todas as soluções foram escritas em
+C com \texttt{pthreads} e semáforos POSIX. A corretude é argumentada a partir
+das restrições do enunciado e reforçada por oráculos instrumentados
+independentes do mecanismo de sincronização testado. O desempenho é avaliado
+por estudos de caso com variação de carga, medindo-se tempo total, vazão,
+latência de espera, speedup, eficiência, sobrecarga de sincronização e uso de
+CPU/trocas de contexto. Os resultados obtidos são registrados nas tabelas e
+figuras deste relatório.
+
+\medskip
+\noindent\textbf{Código-fonte:}
+\ph[URL: repositório GitHub com código, Makefile, script de experimentos e dados brutos]
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ================================================================== %
+\section{Introdução}
+% ================================================================== %
+
+A programação concorrente exige mecanismos que imponham exclusão mútua,
+ordenação e espera condicional entre threads. Sem esses mecanismos, o
+resultado de uma execução depende da interleaved scheduling das threads e o
+programa pode violar invariantes aparentemente óbvias. Semáforos
+\cite{andrews}, monitores e variáveis de condição são as ferramentas clássicas
+para construir essas garantias.
+
+Este relatório cobre os três problemas propostos:
+
+\begin{enumerate}
+  \item \textbf{Montanha-russa:} passageiros e carros cooperam por meio das
+        operações \texttt{board}, \texttt{unboard}, \texttt{load}, \texttt{run}
+        e \texttt{unload}. Na versão com múltiplos carros acrescentam-se a
+        exclusão do embarque e a ordem FIFO de desembarque.
+  \item \textbf{Babuínos:} travessia de uma corda por criaturas de dois
+        sentidos opostos, com limite de cinco indivíduos e ausência de
+        inanição.
+  \item \textbf{H2O:} barreira que agrupa threads em trios com exatamente um
+        oxigênio e dois hidrogênios, preservando a ordem dos \texttt{bond()}.
+\end{enumerate}
+
+A Seção~\ref{sec:met} descreve a metodologia e as métricas. As
+Seções~\ref{sec:coaster}, \ref{sec:baboons} e \ref{sec:h2o} detalham projeto,
+corretude e resultados de cada problema. A Seção~\ref{sec:disc} discute
+ameaças à validade e a Seção~\ref{sec:conc} conclui.
+
+% ================================================================== %
+\section{Metodologia e ambiente}
+\label{sec:met}
+% ================================================================== %
+
+\subsection{Ambiente e instrumentação}
+
+As soluções foram implementadas em C (\texttt{-std=c11}) com
+\texttt{pthreads} e semáforos POSIX. Os tempos simulados de \texttt{load},
+\texttt{run}, \texttt{unload} e de travessia são obtidos com
+\texttt{nanosleep()}; todas as medições de tempo usam
+\texttt{clock\_gettime(CLOCK\_MONOTONIC)}. Cada configuração foi repetida
+\texttt{r = 30} vezes e os resultados brutos foram gravados em CSV pelo script
+\texttt{run\_experiments.sh}.
+
+As medições foram feitas em um notebook com AMD Ryzen 5 7520U com Radeon
+Graphics (8 CPUs lógicas visíveis, 2 threads por núcleo), 6,5\,GiB de RAM,
+Ubuntu 26.04.1 LTS com kernel Linux 7.0.0-43-generic (x86\_64), compilador
+\texttt{gcc} 15.2.0 e \texttt{perf} 7.0.14. Os números das tabelas foram
+obtidos com \texttt{clock\_gettime()} nos programas e com
+\texttt{/usr/bin/time -v}; \texttt{perf} esteve disponível, mas não foi usado
+para as métricas reportadas. As execuções ocorreram em sessão interativa sem
+carga intensa deliberada, embora não tenha sido possível garantir ociosidade
+estrita da máquina.
+
+\subsection{Parâmetros dos experimentos}
+
+A Tabela~\ref{tab:param} reproduz os parâmetros do enunciado.
+
+\begin{table}[htbp]
+\centering
+\caption{Parâmetros dos experimentos (enunciado, Tabela~1).}
+\label{tab:param}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Parâmetro & Símbolo & Valores \\
+\midrule
+Número de carros              & $m$        & 1, 2, 5, 10, 15, 20, 25, 30, 40, 50 \\
+Capacidade do carro           & $C$        & 4 (fixo); sensibilidade: 2, 8 \\
+Passageiros                   & $n$        & $2mC$ (carga proporcional) \\
+Voltas por carro              & $R$        & 20 \\
+Duração de load/run/unload    & $t_L,t_R,t_U$ & 1\,ms, 10\,ms, 1\,ms \\
+Repetições por configuração   & $r$        & 30 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Foram considerados três cenários de carga:
+
+\begin{enumerate}
+  \item \textbf{Escala fixa:} $n=200$ com $mC \le n$. Isola o ganho obtido ao
+        acrescentar carros a uma população constante de passageiros.
+  \item \textbf{Escala proporcional:} $n = 2mC$. Cresce o número de carros e de
+        passageiros juntos, revelando o custo de sincronização.
+  \item \textbf{Sem trabalho simulado:} $t_L=t_R=t_U=0$. Isola a sobrecarga
+        pura dos semáforos e da troca de contexto.
+\end{enumerate}
+
+\subsection{Métricas}
+
+O tempo total $T(m)$ é medido entre a criação das threads e o término de todas
+elas. A vazão, a latência média de espera, o speedup, a eficiência e a
+sobrecarga por volta são dados por
+
+\begin{align}
+  \lambda(m) &= \frac{m\,R\,C}{T(m)} \quad \text{passageiros/s},\\
+  \overline{w} &= \frac{1}{mRC}\sum_{i=1}^{mRC}(t^{\text{board}}_i
+                  - t^{\text{call}}_i),\\
+  S(m) &= \frac{T(1)}{T(m)}, \qquad E(m) = \frac{S(m)}{m},\\
+  O(m) &= \frac{T(m)}{m\,R} \quad \text{(cenário~3)}.
+\end{align}
+
+Uso de CPU e trocas de contexto foram coletados com \texttt{/usr/bin/time -v}
+(e, se disponível, \texttt{perf stat}).
+
+% ================================================================== %
+\section{Problema 1 --- Montanha-Russa}
+\label{sec:coaster}
+% ================================================================== %
+
+\subsection{Solução para um único carro}
+
+A solução usa quatro semáforos. \texttt{vaga} contém as fichas de embarque
+(postadas por \texttt{load}); \texttt{embarcados} é sinalizado uma vez por
+passageiro que embarca; \texttt{desembarque} contém as autorizações de saída
+(postadas por \texttt{unload}); \texttt{desembarcados} é sinalizado por cada
+passageiro ao sair.
+
+\begin{lstlisting}[language={},caption={Solução para um carro.}]
+sem vaga = 0, embarcados = 0
+sem desembarque = 0, desembarcados = 0
+
+thread passageiro:
+  loop:
+    t_call = now()
+    wait(vaga)              # so embarca apos load()
+    board()
+    latencia = now() - t_call
+    signal(embarcados)
+    wait(desembarque)       # so desce apos unload()
+    unboard()
+    signal(desembarcados)
+  endloop
+
+thread carro:
+  loop:
+    load()
+    for k = 1 to C: signal(vaga)
+    for k = 1 to C: wait(embarcados)
+    run()
+    unload()
+    for k = 1 to C: signal(desembarque)
+    for k = 1 to C: wait(desembarcados)
+  endloop
+\end{lstlisting}
+
+\paragraph{Cumprimento das restrições.} (i)~Nenhum passageiro embarca antes de
+\texttt{load()}, pois \texttt{vaga} só recebe fichas nesse instante.
+(ii)~O carro só parte depois de $C$ sinais em \texttt{embarcados}.
+(iii)~Nenhum passageiro desce antes de \texttt{unload()}, pois as fichas de
+\texttt{desembarque} são postadas nesse instante.
+(iv)~O carro só reinicia o ciclo após $C$ sinais em
+\texttt{desembarcados}. Como exatamente $C$ fichas são emitidas por volta,
+no máximo $C$ passageiros entram em cada ciclo.
+
+\subsection{Extensão para múltiplos carros}
+
+A solução anterior não funciona com $m>1$: as fichas de \texttt{vaga} seriam
+disputadas por passageiros de carros diferentes e não haveria ordem de
+desembarque. Foram acrescentados:
+
+\begin{itemize}
+  \item \texttt{turno\_embarque[$0..m-1$]}: ficha round-robin; apenas
+        \texttt{turno\_embarque[0]} inicia com 1. Garante que no máximo um
+        carro esteja embarcando e define a ordem $0,1,\dots,m-1,0,\dots$;
+  \item \texttt{ficha}: fila global de vagas, com $C$ fichas postadas pelo
+        carro que está embarcando;
+  \item \texttt{embarcado[$i$]}, \texttt{desembarque[$i$]} e
+        \texttt{desembarcado[$i$]}: semáforos privados de cada carro;
+  \item \texttt{ordem\_desembarque[$0..m-1$]}: corrente FIFO;
+        \texttt{ordem\_desembarque[0]} inicia com 1 e, ao terminar o
+        desembarque, o carro $i$ sinaliza
+        \texttt{ordem\_desembarque[$(i+1)\bmod m$]};
+  \item \texttt{carro\_atual}: variável compartilhada protegida por mutex,
+        lida pelo passageiro no momento em que consome uma ficha.
+\end{itemize}
+
+\begin{lstlisting}[language={},caption={Carro i na versão com m carros.}]
+thread carro(i):
+  for r = 1 to R:
+    wait(turno_embarque[i])       # exclusao do embarque
+    carro_atual = i               # sob mutex
+    load()
+    for k = 1 to C: signal(ficha)
+    for k = 1 to C: wait(embarcado[i])
+    signal(turno_embarque[(i+1) mod m])
+
+    run()                         # carros podem correr ao mesmo tempo
+
+    wait(ordem_desembarque[i])    # FIFO de desembarque
+    unload()
+    for k = 1 to C: signal(desembarque[i])
+    for k = 1 to C: wait(desembarcado[i])
+    signal(ordem_desembarque[(i+1) mod m])
+  endfor
+\end{lstlisting}
+
+\begin{lstlisting}[language={},caption={Passageiro na versão com m carros.}]
+thread passageiro:
+  loop:
+    t_call = now()
+    wait(ficha)                   # espera o carro abrir o embarque
+    se meta de embarques atingida: sai
+    car = carro_atual             # sob mutex
+    board()
+    signal(embarcado[car])
+    wait(desembarque[car])
+    unboard()
+    signal(desembarcado[car])
+  endloop
+\end{lstlisting}
+
+\paragraph{Por que a ordem é preservada.} O turno de embarque e a corrente de
+desembarque percorrem os índices na mesma sequência circular. Assim, o carro
+que embarcou primeiro é sempre o primeiro a receber o sinal de
+\texttt{ordem\_desembarque}. Além disso, o carro $i$ só passa o sinal para
+$i+1$ depois de receber $C$ confirmações de \texttt{desembarcado[$i$]},
+garantindo que todos os passageiros de uma carga desembarquem antes de
+qualquer passageiro da carga seguinte. Como \texttt{run()} não é protegido
+por nenhum desses semáforos, vários carros podem estar na pista
+simultaneamente, como exigido.
+
+Para evitar que um passageiro fique preso quando a meta de embarques é
+atingida, a thread principal sinaliza \texttt{ficha} $n$ vezes após o término
+de todos os carros; os passageiros acordados relicitam a meta e encerram.
+
+\subsection{Instrumentação e verificação}
+
+Além das métricas da Seção~\ref{sec:met}, a implementação mantém oráculos com
+mutex próprio: contador de passageiros a bordo por carro (com
+\texttt{max\_onboard} observado), verificação de que apenas um carro está
+embarcando e contador de violações. A latência é measures desde logo antes de
+\texttt{wait(ficha)} até a efetiva chamada de \texttt{board()}.
+
+Nas 1500 execuções finais da montanha-russa (três cenários, 30 repetições por
+configuração) o contador de violações foi zero em todas as linhas. O valor
+máximo de \texttt{max\_onboard} foi exatamente igual à capacidade configurada
+em cada caso: 2 para $C=2$, 4 para $C=4$ e 8 para $C=8$ (pico global 8). Portanto
+nenhum carro excedeu sua capacidade e nunca houve dois embarques simultâneos.
+
+\subsection{Resultados dos estudos de caso}
+
+\subsubsection{Cenário 1 --- escala fixa (n = 200, C = 4)}
+
+\begin{table}[htbp]
+\centering
+\caption{Cenário~1: média de $r=30$ execuções. Preencher com os dados medidos.}
+\label{tab:c1}
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$m$ & $T(m)$ [s] & $\lambda$ [pax/s] & $\overline{w}$ [ms] & $S(m)$ & $E(m)$ \\
+\midrule
+1  & 0.256 & 312.1  & 119.22 & 1.00 & 1.000 \\
+2  & 0.258 & 620.2  & 106.42 & 0.99 & 0.497 \\
+5  & 0.261 & 1530.1 & 77.35  & 0.98 & 0.196 \\
+10 & 0.264 & 3029.7 & 43.42  & 0.97 & 0.097 \\
+15 & 0.360 & 3331.2 & 40.80  & 0.71 & 0.047 \\
+20 & 0.475 & 3369.6 & 41.85  & 0.54 & 0.027 \\
+25 & 0.590 & 3389.9 & 42.20  & 0.43 & 0.017 \\
+30 & 0.702 & 3417.8 & 42.51  & 0.37 & 0.012 \\
+40 & 0.941 & 3402.2 & 42.18  & 0.27 & 0.007 \\
+50 & 1.177 & 3398.4 & 42.21  & 0.22 & 0.004 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=.88\textwidth]{resultados/graficos/cenario1_tempo.pdf}
+\caption{Tempo total em função do número de carros (cenário~1). Barras
+indicam $\pm$1 desvio-padrão das 30 repetições.}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{resultados/graficos/cenario1_metricas.pdf}
+\caption{Vazão, latência e speedup (cenário~1). No painel de speedup, a linha
+tracejada é o ideal $S(m)=m$ e o eixo $y$ está em escala logarítmica.}
+\end{figure}
+
+Com $n=200$ fixo, o tempo não cai com $m$: de $m=1$ a $m=10$ ele fica
+praticamente constante (0,256--0,264\,s, $S$ entre 1,00 e 0,97) e a partir de
+$m=15$ cresce de forma quase linear, chegando a 1,177\,s com $m=50$. A latência
+é o único indicador que melhora nesse intervalo, caindo de 119,22\,ms para
+43,42\,ms em $m=10$ e estabilizando em torno de 42\,ms. A vazão satura perto de
+3400 passageiros/s entre $m=15$ e $m=30$. A eficiência já é 0,497 em $m=2$,
+0,097 em $m=10$ e apenas 0,004 em $m=50$. Isso ocorre porque, embora a população $n$ seja fixa, cada carro executa
+$R=20$ voltas de $C$ passageiros, de modo que o número total de embarques
+$mRC$ cresce com $m$ (de 80 em $m=1$ a 4000 em $m=50$). Como
+\texttt{load}/\texttt{unload} são serializados pelo turno de embarque e pela
+corrente de desembarque, acrescentar carros aumenta esse trabalho serial e o
+custo de escalonamento. A queda da latência até $m\simeq 10$ reflete a maior
+facilidade de um passageiro encontrar uma vaga; depois disso a espera
+estabiliza porque o gargalo passa a ser a fila de fichas. Em $m=50$ temos
+$mC=200=n$, isto é, todos os carros podem embarcar cheios simultaneamente,
+mas cada passageiro completa 20 viagens, o que explica o tempo total elevado.
+
+\subsubsection{Cenário 2 --- escala proporcional (n = 2mC)}
+
+\begin{table}[htbp]
+\centering
+\caption{Cenário~2: $C=4$, $n=2mC$. Média de $r=30$ execuções.}
+\label{tab:c2}
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+$m$ & $T(m)$ [s] & $\lambda$ [pax/s] & $\overline{w}$ [ms] & $n$ \\
+\midrule
+1  & 0.252 & 316.9  & 13.16 & 8 \\
+2  & 0.254 & 629.8  & 13.13 & 16 \\
+5  & 0.257 & 1553.7 & 13.11 & 40 \\
+10 & 0.263 & 3036.6 & 13.27 & 80 \\
+15 & 0.358 & 3351.3 & 21.31 & 120 \\
+20 & 0.474 & 3372.7 & 31.54 & 160 \\
+25 & 0.590 & 3389.9 & 42.20 & 200 \\
+30 & 0.705 & 3402.3 & 52.71 & 240 \\
+40 & 0.942 & 3397.5 & 73.31 & 320 \\
+50 & 1.174 & 3408.0 & 92.98 & 400 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Sensibilidade à capacidade $C$ (cenário~2).}
+\label{tab:c2b}
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$C$ & $m$ & $n$ & $T(m)$ [s] & $\lambda$ [pax/s] & $\overline{w}$ [ms] \\
+\midrule
+2 & 10 & 40  & 0.263 & 1523.2 & 13.33 \\
+2 & 50 & 200 & 1.173 & 1705.2 & 96.34 \\
+4 & 10 & 80  & 0.263 & 3036.6 & 13.27 \\
+4 & 50 & 400 & 1.174 & 3408.0 & 92.98 \\
+8 & 10 & 160 & 0.269 & 5938.6 & 13.32 \\
+8 & 50 & 800 & 1.220 & 6556.8 & 89.36 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Com $C=4$, $T$ permanece em 0,252--0,263\,s até $m=10$ e depois cresce
+quase linearmente até 1,174\,s em $m=50$; a vazão satura em cerca de 3400
+passageiros/s e a espera média sobe de 13\,ms para 92,98\,ms. Mantido $m$,
+aumentar $C$ quase não altera $T$ (1,173\,s, 1,174\,s e 1,220\,s em $m=50$
+para $C=2,4,8$), pois o número de voltas $R=20$ é o mesmo e o custo por volta
+é dominado por $t_L+t_R+t_U=12$\,ms. Em compensação, a vazão cresce
+proporcionalmente a $C$ (1705,2, 3408,0 e 6556,8 passageiros/s em $m=50$) e a
+latência cai levemente (96,34, 92,98 e 89,36\,ms), já que cada volta acomoda
+mais passageiros com o mesmo número de sincronizações de carro.
+
+\subsubsection{Cenário 3 --- sobrecarga de sincronização}
+
+\begin{table}[htbp]
+\centering
+\caption{Cenário~3: $t_L=t_R=t_U=0$. Sobrecarga por volta $O(m)=T(m)/(mR)$.}
+\label{tab:c3}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+$m$ & $T(m)$ [s] & $O(m)$ [ms/volta] & $O(m)$ cenário~2 [ms/volta] & Diferença \\
+\midrule
+1  & 0.0014 & 0.072 & 12.62 & 12.55 \\
+5  & 0.0071 & 0.071 & 2.57  & 2.50 \\
+10 & 0.0105 & 0.052 & 1.32  & 1.26 \\
+20 & 0.0193 & 0.048 & 1.19  & 1.14 \\
+50 & 0.0573 & 0.057 & 1.17  & 1.12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A coluna ``Diferença'' é $O_{\text{cenário~2}}-O_{\text{cenário~3}}$ com
+$C=4$; ela corresponde basicamente ao trabalho simulado por volta.
+
+\begin{table}[htbp]
+\centering
+\caption{Uso de CPU e trocas de contexto no cenário~3
+($\texttt{/usr/bin/time -v}$, uma execução por configuração).}
+\label{tab:cpu}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+$m$ & Uso de CPU [\%] & Trocas voluntárias & Trocas involuntárias & Faults (minor/major) \\
+\midrule
+1  & 133\% & 221   & 8   & 103/0 \\
+10 & 271\% & 2344  & 110 & 271/0 \\
+50 & 160\% & 11918 & 441 & 1021/0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Sem trabalho simulado, $O(m)$ fica entre 0,048\,ms/volta ($m=20$) e
+0,072\,ms/volta ($m=1$) e não apresenta tendência de crescimento clara: o valor
+em $m=50$ (0,057\,ms/volta) é menor que o de $m=1$. Já no cenário~2 o tempo por
+volta é de 1,17\,ms em $m=50$ e 12,62\,ms em $m=1$, dominado pelos 12\,ms de
+\texttt{load}/\texttt{run}/\texttt{unload}. A diferença de 1,12--12,55\,ms
+confirma que o custo puro da sincronização é pequeno, da ordem de dezenas de
+microsegundos por volta, mesmo com dezenas de carros. O uso de CPU no cenário~3
+passa de 133\% em $m=1$ para 271\% em $m=10$ e 160\% em $m=50$, enquanto as
+trocas voluntárias de contexto sobem de 221 para 11918: o escalonamento
+cooperativo dos semáforos é o principal custo quando o trabalho útil desaparece.
+
+% ================================================================== %
+\section{Problema 2 --- Travessia dos babuínos}
+\label{sec:baboons}
+% ================================================================== %
+
+\subsection{Projeto da solução}
+
+A solução combina três mecanismos:
+
+\begin{enumerate}
+  \item \textbf{Turnstile FIFO por bilhete} (mutex + variável de condição):
+        cada babuíno recebe um número crescente e só entra quando
+        \texttt{servindo} iguala o seu bilhete. Isso implementa um semáforo
+        forte (ordem de chegada), necessário porque um semáforo POSIX comum
+        não garante FIFO e, portanto, não garante ausência de inanição;
+  \item \textbf{Semaforo de capacidade} \texttt{corda=5}: limite rígido de
+        babuínos simultâneos;
+  \item \textbf{Variável \texttt{sentido\_ativo}}: enquanto a corda não está
+        vazia, só babuínos do sentido ativo podem entrar.
+\end{enumerate}
+
+\begin{lstlisting}[language={},caption={Travessia de um babuíno do sentido d.}]
+global: mutex, cond, proximo = 0, servindo = 0
+        sentido_ativo = -1, na_corda = 0
+sem corda = 5
+
+thread babuino(d):
+  t_chegada = now()
+  lock(mutex)
+    meu = proximo++
+    while meu != servindo or (na_corda > 0 and sentido_ativo != d):
+      wait(cond, mutex)
+  unlock(mutex)
+
+  wait(corda)                 # limite de 5
+  lock(mutex)
+    if na_corda == 0: sentido_ativo = d
+    na_corda++
+    servindo++                # proximo bilhete pode avancar
+    broadcast(cond)
+  unlock(mutex)
+
+  t_entrada = now()
+  traverse()                  # Tc com jitter de +/- 20%
+  t_saida = now()
+
+  lock(mutex)
+    na_corda--
+    if na_corda == 0: sentido_ativo = -1
+    broadcast(cond)
+  unlock(mutex)
+  signal(corda)
+\end{lstlisting}
+
+\paragraph{Oráculos.} Um mutex independente protege
+\texttt{na\_corda[0]}, \texttt{na\_corda[1]} e \texttt{max\_total},
+atualizados logo antes da travessia e logo depois dela. Violações são
+contadas quando os dois sentidos aparecem juntos ou quando o total passa de
+5. Para cada travessia são registrados \texttt{t\_chegada},
+\texttt{t\_entrada} e \texttt{t\_saida}. Uma thread watchdog verifica a cada
+100\,ms se houve progresso; após 10\,s sem conclusão com travessias
+pendentes, ela sinaliza suspeita de deadlock.
+
+\subsection{Análise de corretude}
+
+\begin{description}
+  \item[O1 --- segurança] A condição \texttt{na\_corda $>0$ e
+        sentido\_ativo $\neq d$} bloqueia qualquer babuíno do sentido
+        oposto. A variável só é alterada sob mutex e apenas quando a corda
+        fica vazia.
+  \item[O2 --- capacidade] O semáforo \texttt{corda}, inicializado com 5, é
+        adquirido antes da entrada e liberado após a saída, limitando o total.
+  \item[O3 --- vivacidade] Os bilhetes são crescentes e \texttt{servindo} só
+        avança na ordem de emissão. Um babuíno pode ser atrasado por, no
+        máximo, os babuínos que receberam bilhete antes dele; portanto não há
+        inanição. O watchdog fornece uma verificação adicional em tempo de
+        execução.
+\end{description}
+
+Note que o turnstile estrito pode formar lotes menores que 5 quando os
+sentidos se alternam na fila; isso reduz vazão, mas não compromete a
+segurança nem a vivacidade.
+
+\subsection{Resultados}
+
+\begin{table}[htbp]
+\centering
+\caption{Resultados da variação de carga (média de $r=30$ execuções).}
+\label{tab:bab}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}cccccccc@{}}
+\toprule
+$n_0$ & $n_1$ & $K$ & Travessias & $T$ [s] & $\lambda$ [trav/s] &
+$\overline{w}$ [ms] & $w_{\max}$ [ms] \\
+\midrule
+5   & 5   & 10 & 100  & 2.350  & 43.11 & 126.81  & 161.24 \\
+25  & 25  & 10 & 500  & 10.645 & 46.97 & 913.10  & 1024.72 \\
+50  & 50  & 10 & 1000 & 20.954 & 47.76 & 1894.34 & 2072.68 \\
+100 & 100 & 10 & 2000 & 41.600 & 48.09 & 3854.93 & 4173.16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Verificação dos oráculos e do watchdog.}
+\label{tab:bab-oracle}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Configuração & $\max(\texttt{na\_corda}[0]+\texttt{na\_corda}[1])$ &
+Violações O1 & Violações O2 & Watchdog \\
+\midrule
+$n_0=5$, $n_1=5$   & 5 & 0 & 0 & 0 \\
+$n_0=25$, $n_1=25$ & 5 & 0 & 0 & 0 \\
+$n_0=50$, $n_1=50$ & 5 & 0 & 0 & 0 \\
+$n_0=100$, $n_1=100$ & 5 & 0 & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Cada linha resume 30 execuções; $\max(\texttt{na\_corda}[0]+\texttt{na\_corda}[1])$
+é o maior valor observado entre todas as repetições. Como a coluna
+\texttt{violations} do CSV (soma das violações O1 e O2) foi zero em todas as
+120 execuções, ambas as verificações permaneceram sem ocorrências.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{resultados/graficos/baboons_desempenho.pdf}
+\caption{Desempenho dos babuínos sob carga crescente. O terceiro painel mostra
+a dispersão da espera média entre as 30 execuções de cada configuração; o CSV
+não registra o tempo individual de cada travessia.}
+\end{figure}
+
+A vazão cresce de 43,11 para 48,09 travessias/s quando a carga passa de 100
+para 2000 travessias, aproximando-se do limite teórico $5/T_c=50$ travessias/s.
+A espera média, porém, cresce de 126,81\,ms para 3854,93\,ms: com os sentidos
+equilibrados, o turnstile estrito forma lotes menores e a corda precisa esvaziar
+antes de cada troca de sentido. O desvio-padrão do tempo total ficou entre
+0,034\,s e 0,765\,s. Em todas as 120 execuções \texttt{max\_total} foi exatamente
+5, a coluna de violações foi zero e o watchdog nunca disparou, confirmando
+capacidade, exclusão de sentidos e vivacidade.
+
+% ================================================================== %
+\section{Problema 3 --- Construindo H2O}
+\label{sec:h2o}
+% ================================================================== %
+
+\subsection{Projeto da barreira}
+
+O estado compartilhado é: \texttt{sem\_h} e \texttt{sem\_o} (threads
+bloqueadas), \texttt{count\_mu} (protege \texttt{h\_wait} e
+\texttt{o\_wait}), \texttt{form\_gate} (garante uma molécula na fase de
+bond por vez) e o par mutex/variável de condição que controla a geração.
+
+\begin{lstlisting}[language={},caption={Chegada de uma thread do tipo t.}]
+sem sem_h = 0, sem_o = 0, count_mu = 1, form_gate = 1
+mutex bond_mu; cond bond_cv
+h_wait = 0, o_wait = 0, geracao = 0, bonds = 0
+
+thread atomo(t):
+  wait(count_mu)
+    se t == H: h_wait++ senao o_wait++
+    formou = (h_wait >= 2 and o_wait >= 1)
+    se formou: h_wait -= 2; o_wait -= 1
+  signal(count_mu)
+
+  se formou:
+    wait(form_gate)
+    g = geracao                       # sob bond_mu
+    se t == H: signal(sem_h); signal(sem_o)
+    senao:     signal(sem_h); signal(sem_h)
+    bond_phase(t, g)                  # a formadora entra direto
+    signal(form_gate)
+  senao:
+    wait(sem_h ou sem_o)
+    g = geracao                       # sob bond_mu
+    bond_phase(t, g)
+
+bond_phase(t, g):
+  lock(bond_mu)
+    registra t na ordem dos bond()
+    bonds++
+    se bonds == 3: bonds = 0; geracao++; broadcast(bond_cv)
+    while g >= geracao: wait(bond_cv, bond_mu)
+  unlock(bond_mu)
+\end{lstlisting}
+
+\paragraph{Ideia central.} Quando a contagem atinge $h\_wait \ge 2$ e
+$o\_wait \ge 1$, a thread formadora reserva as três posições (duas H e uma O),
+acorda apenas as outras duas threads reservadas e participa diretamente do
+\texttt{bond()}. É importante que a formadora \emph{não} tente adquirir uma
+ficha do mesmo semáforo que acabou de sinalizar: se outras threads já
+estivessem bloqueadas nesse semáforo, elas poderiam consumir a ficha e a
+formadora ficaria esperando para sempre. O semáforo
+\texttt{form\_gate} impede que uma molécula seguinte seja formada antes do
+término da fase de bond da atual. A barreira de geração só avança depois que
+três \texttt{bond()} foram registrados. Assim, ao dividir a sequência de
+saída em blocos de três, cada bloco contém exatamente um O e dois H.
+
+\subsection{Correção e testes}
+
+A decisão de formar a molécula é atômica (sob \texttt{count\_mu}) e os
+contadores são decrementados no mesmo instante em que as fichas são
+reservadas, evitando que dois formadores reivindiquem as mesmas threads.
+A leitura de \texttt{geracao} pelas threads acordadas é segura porque a
+geração só avança quando as três threads da molécula corrente já chamaram
+\texttt{bond()}.
+
+\begin{table}[htbp]
+\centering
+\caption{Testes de formação de moléculas (a ordem de saída pode variar).}
+\label{tab:h2o}
+\begin{tabular}{@{}llc@{}}
+\toprule
+Entrada & Saída observada & Validação \\
+\midrule
+\texttt{HOH}     & \texttt{HHO} & OK \\
+\texttt{OOHHHH}  & \texttt{HHOHHO} & OK \\
+\texttt{OHHHOH}  & \texttt{HHOHHO} & OK \\
+\shortstack{1000 moléculas (3000 átomos) embaralhadas,\\ com \texttt{-d 200}} & \shortstack{1000 blocos válidos\\ (2 H e 1 O cada)} & OK \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Foi executado um teste com 1000 moléculas (2000 \texttt{H} e 1000 \texttt{O})
+em ordem aleatória e com atrasos aleatórios de até 200\,$\mu$s por thread
+(\texttt{-d 200}). O programa registrou 3000 chamadas de \texttt{bond()},
+formou exatamente 1000 moléculas e a validação agrupou os 3000 caracteres em
+1000 blocos de três, cada um com dois \texttt{H} e um \texttt{O}. Nenhum bloco
+foi considerado inválido e a barreira por geração impediu que o \texttt{bond()}
+de uma molécula aparecesse antes do último \texttt{bond()} da anterior.
+
+% ================================================================== %
+\section{Discussão geral e ameaças à validade}
+\label{sec:disc}
+% ================================================================== %
+
+\begin{itemize}
+  \item \textbf{Overhead de criação de threads.} $T(m)$ inclui criação e
+        junção das threads. Em configurações com $m$ pequeno esse custo pode
+        ser comparável ao trabalho simulado; em $m$ grande, o escalonamento
+        de centenas de threads domina.
+  \item \textbf{Sleeps não exatos.} \texttt{nanosleep()} pode acordar tarde
+        por interferência do escalonador. A jitter de $\pm 20\%$ dos
+        babuínos é intencional, mas os demais tempos têm pequena variação.
+  \item \textbf{Tempo compartilhado.} Se outras aplicações estiverem ativas,
+        a vazão e a latência são afetadas. Por isso as 30 repetições são
+        resumidas por média e desvio-padrão.
+  \item \textbf{FIFO do turnstile.} A escolha de mutex + variável de condição
+        para os babuínos torna explícita a política de chegada; usar apenas
+        semáforos POSIX não permitiria afirmar ausência de inanição com o
+        mesmo rigor.
+  \item \textbf{Deadlock identificado no H2O.} Na primeira versão, a thread
+        formadora tentava adquirir uma ficha do mesmo semáforo que havia
+        acabado de sinalizar. Com chegadas embaralhadas, outras threads
+        podiam consumir as duas fichas e a formadora ficava bloqueada,
+        impedindo a geração de avançar. A correção foi fazer a formadora
+        participar diretamente da barreira, sinalizando apenas as outras duas
+        posições do trio. O teste com 1000 moléculas e atrasos aleatórios
+        passou após a correção.
+  \item \textbf{Escolha de $n$ fixo.} No cenário~1, para $m=50$ temos
+        $mC = 200 = n$, isto é, todos os carros podem embarcar cheios ao mesmo
+        tempo; como $R=20$, cada passageiro completa 20 viagens em média, e não
+        apenas uma. A comparação com $m=1$ deve considerar esse efeito.
+\end{itemize}
+
+% ================================================================== %
+\section{Conclusão}
+\label{sec:conc}
+% ================================================================== %
+
+As três soluções foram implementadas com sincronização explícita e validadas
+por oráculos independentes. A montanha-russa com múltiplos carros mostrou que
+é possível obter paralelismo na pista sem abrir mão da ordem de desembarque,
+basta separar o turno de embarque da corrente de desembarque. Os babuínos
+ilustraram que segurança (sentido único, limite de cinco) e vivacidade
+(ausência de inanição) exigem mecanismos distintos. O H2O mostrou como uma
+barreira por geração garante a atomicidade lógica de um grupo de threads que
+não se conhecem.
+
+\begin{pend}
+Escrever um parágrafo final com a experiência do grupo: qual problema foi
+mais difícil, que erro de sincronização ocorreu durante o desenvolvimento e
+como foi diagnosticado.
+\end{pend}
+
+% ================================================================== %
+\appendix
+\section{Como executar e localização do código}
+
+\begin{lstlisting}[language={},caption={Comandos utilizados.}]
+make
+./roller_coaster -m 1 -C 4 -R 20 -n 200
+./roller_coaster -m 20 -C 4 -R 20 -n 200
+./roller_coaster -m 20 -C 4 -R 20
+./roller_coaster -m 20 -C 4 -R 20 -l 0 -s 0 -u 0
+./baboons -a 25 -b 25 -k 10 -t 100000
+./h2o HOH
+./h2o OOHHHH -v
+REPS=30 ./run_experiments.sh
+\end{lstlisting}
+
+\begin{pend}
+\textbf{URL do código-fonte (obrigatório no enunciado):}\par
+\ph[URL: https://github.com/.../tp2]
+\end{pend}
+
+\begin{pend}
+\textbf{Contribuição de cada integrante (opcional, se trabalho em grupo):}\par
+\ph[Integrante 1: ...; Integrante 2: ...; Integrante 3: ...]
+\end{pend}
+
+\begin{thebibliography}{9}
+\bibitem{andrews} G. R. Andrews. \emph{Concurrent Programming: Principles and
+Practice}. Addison-Wesley, 1991.
+\bibitem{tanenbaum} A. S. Tanenbaum. \emph{Modern Operating Systems}.
+Prentice Hall, 2a. edição, 2001.
+\end{thebibliography}
+
+\end{document}
